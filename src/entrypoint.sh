@@ -4,6 +4,52 @@
 # docker-systemctl-replacement (systemctl3.py), then keep PID 1 alive.
 set -uo pipefail
 
+HEBIN=/usr/local/hestia/bin
+CF=/usr/local/hestia/conf/hestia.conf
+
+# --- graceful shutdown ------------------------------------------------------
+# `docker stop` sends SIGTERM to tini, which forwards it to this script. Stop
+# the services in order - front ends first, then the databases - so MariaDB
+# and PostgreSQL shut down cleanly instead of being SIGKILLed with the
+# container (which meant crash recovery on every start and a stale
+# postmaster.pid). Installed early so a stop during start-up is handled too.
+# Give the container enough time to finish: `stop_grace_period: 1m` in compose
+# or `docker stop -t 60` (Docker's default is only 10s).
+svc_known() { printf '%s\n' "${KNOWN_UNITS:-}" | grep -qx "$1.service"; }
+shutdown() {
+  trap '' TERM INT
+  echo "[entrypoint] stopping services..."
+  # stop the log tail first: the bare `wait`s below wait for ALL children
+  [ -n "${TAIL_PID:-}" ] && kill "$TAIL_PID" 2>/dev/null
+  # 1) everything that talks to the databases, in parallel
+  for s in hestia nginx apache2 ${PHPFPM:-} vsftpd dovecot exim4 named cron; do
+    svc_known "$s" || continue
+    /usr/bin/systemctl3.py stop "$s" >/dev/null 2>&1 &
+  done
+  pkill -x sshd 2>/dev/null
+  wait
+  # 2) the databases, each with its own clean-shutdown command
+  if command -v pg_ctlcluster >/dev/null 2>&1; then
+    for v in $(ls /var/lib/postgresql 2>/dev/null | grep -E '^[0-9]+$'); do
+      [ -d "/etc/postgresql/$v/main" ] || continue
+      pg_ctlcluster "$v" main stop -m fast >/dev/null 2>&1 \
+        && echo "[entrypoint] postgresql $v stopped cleanly" &
+    done
+  fi
+  if pgrep -x mariadbd >/dev/null 2>&1; then
+    mariadb-admin shutdown >/dev/null 2>&1 \
+      || /usr/bin/systemctl3.py stop mariadb >/dev/null 2>&1
+    for _ in $(seq 1 45); do pgrep -x mariadbd >/dev/null 2>&1 || break; sleep 1; done
+    pgrep -x mariadbd >/dev/null 2>&1 \
+      && echo "[entrypoint] WARN: mariadb still running at exit" \
+      || echo "[entrypoint] mariadb stopped cleanly"
+  fi
+  wait
+  echo "[entrypoint] stopped."
+  exit 0
+}
+trap shutdown TERM INT
+
 # Ensure the systemctl shim is in place (apt upgrades during build can restore
 # the real binary).
 if [ ! -L /usr/bin/systemctl ]; then
@@ -32,6 +78,85 @@ seed /home                  /opt/seed/home
 mkdir -p /backup
 chown -R mysql:mysql /var/lib/mysql 2>/dev/null || true
 chown -R postgres:postgres /var/lib/postgresql 2>/dev/null || true
+
+# Nothing is running yet, so any postmaster.pid in the persisted data dir is a
+# leftover from a container that was killed. PIDs are reused across container
+# lifetimes, so PostgreSQL can mistake it for a live server and refuse to start.
+rm -f /var/lib/postgresql/*/main/postmaster.pid 2>/dev/null || true
+
+# The installer's one-shot "add a web domain for the hostname + Let's Encrypt"
+# job makes no sense in a container (removed at build; belt and braces here).
+rm -f /etc/cron.d/hestia-ssl 2>/dev/null || true
+
+# --- match the persisted config to the subsystems in THIS image -------------
+# hestia.conf lives in the persisted conf volume and records which mail / DNS /
+# FTP daemons the panel manages. When the data was created by a different
+# variant (full <-> web) those entries no longer match what is installed: the
+# panel would offer mail/DNS/FTP it can't serve and every rebuild would error.
+# Take these keys from the image's own config. Nothing is deleted - mail
+# domains, zones and FTP accounts stay in the data and come back with the full
+# variant.
+SEED_CF=/opt/seed/hestia-conf/hestia.conf
+if [ -f "$SEED_CF" ] && [ -f "$CF" ]; then
+  for key in MAIL_SYSTEM IMAP_SYSTEM ANTISPAM_SYSTEM ANTIVIRUS_SYSTEM DNS_SYSTEM FTP_SYSTEM; do
+    want="$(sed -n "s/^$key='\(.*\)'\$/\1/p" "$SEED_CF" | head -1)"
+    have="$(sed -n "s/^$key='\(.*\)'\$/\1/p" "$CF" | head -1)"
+    [ "$want" = "$have" ] && continue
+    if grep -q "^$key=" "$CF"; then
+      sed -i "s|^$key=.*|$key='$want'|" "$CF"
+    else
+      echo "$key='$want'" >> "$CF"
+    fi
+    echo "[entrypoint] $key: '${have}' -> '${want}' (matching this image)"
+  done
+fi
+
+# --- admin password: in place BEFORE the panel starts ----------------------
+# /etc/shadow belongs to the image, where admin is locked (the build-time
+# placeholder is never valid). The real hash lives in the persisted user.conf
+# (MD5='...'); put it back first thing, so there is no window in which the
+# panel is up with anything but the real password.
+ADMIN_UC=/usr/local/hestia/data/users/admin/user.conf
+admin_hash() { sed -n "s/^MD5='\(.*\)'\$/\1/p" "$ADMIN_UC" 2>/dev/null | head -1; }
+PW_SENTINEL=/usr/local/hestia/data/.admin-password-set
+if id admin >/dev/null 2>&1 && [ -f "$ADMIN_UC" ]; then
+  H="$(admin_hash)"
+  [ -n "$H" ] && usermod -p "$H" admin 2>/dev/null
+  # First run (no sentinel): set the password from APP_PASSWORD (Umbrel) /
+  # HESTIA_ADMIN_PASSWORD. Once only, so a password you later change in the
+  # panel is never overwritten. With neither set, a random one is generated and
+  # printed here - unless the persisted data already holds a password of your
+  # own (anything other than "locked" or the old images' placeholder).
+  if [ ! -f "$PW_SENTINEL" ]; then
+    ADMIN_PW="${HESTIA_ADMIN_PASSWORD:-${APP_PASSWORD:-}}"
+    GENERATED=""
+    if [ -z "$ADMIN_PW" ]; then
+      case "$H" in
+        ''|'!'*|'*'*) GENERATED=1 ;;
+        *) "$HEBIN/v-check-user-password" admin changeme >/dev/null 2>&1 && GENERATED=1 ;;
+      esac
+      [ -n "$GENERATED" ] && ADMIN_PW="$(tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c 20)"
+    fi
+    if [ -z "$ADMIN_PW" ]; then
+      touch "$PW_SENTINEL"     # user-managed password already in the data
+    else
+      for _ in 1 2 3 4 5; do
+        if "$HEBIN/v-change-user-password" admin "$ADMIN_PW" >/dev/null 2>&1; then
+          touch "$PW_SENTINEL"
+          if [ -n "$GENERATED" ]; then
+            echo "[entrypoint] no APP_PASSWORD / HESTIA_ADMIN_PASSWORD set - generated admin password: $ADMIN_PW"
+          else
+            echo "[entrypoint] admin password initialised"
+          fi
+          break
+        fi
+        sleep 2
+      done
+      [ -f "$PW_SENTINEL" ] || echo "[entrypoint] WARN: could not set the admin password; admin stays locked (will retry on next start)"
+    fi
+    unset ADMIN_PW
+  fi
+fi
 
 # The panel PHP (hestia-php runs as hestiaweb) must be able to write its session
 # files; on the bind-mounted data dir the sessions dir comes back root-owned, so
@@ -123,8 +248,6 @@ for svc in cron mariadb ${PHPFPM:-} exim4 dovecot named vsftpd hestia; do
   fi
 done
 
-HEBIN=/usr/local/hestia/bin
-
 # --- PostgreSQL cluster + DB-host registration -----------------------------
 # Debian's postgresql.service is just a wrapper that, under systemd, pulls in
 # the versioned postgresql@<ver>-main unit; the systemctl shim can't, so the
@@ -183,23 +306,6 @@ for _ in $(seq 1 60); do
   sleep 2
 done
 
-# --- set admin password (early, before the rebuild + before "ready") --------
-# Umbrel passes APP_PASSWORD into the container env (or set HESTIA_ADMIN_PASSWORD
-# directly). Doing this in the entrypoint  -  not a post-start hook  -  and BEFORE
-# the slower rebuild means it's applied before the app is reported ready.
-# Once-only, guarded by a sentinel in persisted data so a password you later
-# change in the panel is never overwritten.
-ADMIN_PW="${HESTIA_ADMIN_PASSWORD:-${APP_PASSWORD:-}}"
-PW_SENTINEL=/usr/local/hestia/data/.admin-password-set
-if [ -n "$ADMIN_PW" ] && [ ! -f "$PW_SENTINEL" ]; then
-  for _ in $(seq 1 30); do
-    if "$HEBIN/v-list-users" >/dev/null 2>&1 && "$HEBIN/v-change-user-password" admin "$ADMIN_PW"; then
-      touch "$PW_SENTINEL"; echo "[entrypoint] admin password initialised"; break
-    fi
-    sleep 2
-  done
-fi
-
 # --- relax CSRF origin/port heuristic for reverse-proxy use ----------------
 # Behind Umbrel's app_proxy the panel's external port (e.g. 8084) never matches
 # its internal SERVER_PORT (8083), so HestiaCP's origin/port CSRF check
@@ -207,7 +313,6 @@ fi
 # with "Potential CSRF use detected". Force POLICY_CSRF_STRICTNESS=0 (the
 # per-session form token still protects requests) - done every boot so existing
 # installs are fixed on restart, not only fresh ones.
-CF=/usr/local/hestia/conf/hestia.conf
 if [ -f "$CF" ] && ! grep -q "POLICY_CSRF_STRICTNESS='0'" "$CF"; then
   if grep -q POLICY_CSRF_STRICTNESS "$CF"; then
     sed -i "s/POLICY_CSRF_STRICTNESS=.*/POLICY_CSRF_STRICTNESS='0'/" "$CF"
@@ -279,6 +384,71 @@ if [ -n "$CUR_IP" ] && [ -d /usr/local/hestia/data ]; then
       | xargs -r sed -i "s/$OLDIP/$CUR_IP/g"
   done
 fi
+
+# --- HestiaCP upgrade: migrate persisted data to this image's version -------
+# The image ships a new HestiaCP, but data/ and conf/ are persisted volumes
+# seeded once - so the migrations a normal `apt upgrade` runs from the
+# package's postinst would never touch them. When the version recorded in the
+# persisted hestia.conf is older than the installed package, run that same
+# routine here (HestiaCP's own func/upgrade.sh): health check + config repair,
+# data-format updates, every version script between the two versions, template
+# refresh and user rebuild as those scripts request, then record the version.
+# Left out are the postinst steps that only refresh files which are already
+# current in a freshly built image (composer deps, phpMyAdmin, File Manager,
+# webmail). Configs and templates are backed up first, with the log, under
+# /backup/hestia-upgrade/. If it fails, VERSION is left untouched and the
+# upgrade is retried on the next start.
+hestia_upgrade() {
+  local img_ver data_ver
+  img_ver="$(dpkg-query -W -f='${Version}' hestia 2>/dev/null | sed -E 's/-[0-9]{1,}\+[a-z0-9\.]{1,}//')"
+  data_ver="$(sed -n "s/^VERSION='\(.*\)'\$/\1/p" "$CF" 2>/dev/null | head -1)"
+  [ -n "$img_ver" ] && [ -n "$data_ver" ] || return 0
+  [ "$img_ver" = "$data_ver" ] && return 0
+  if [ "$(printf '%s\n%s\n' "$data_ver" "$img_ver" | sort -V | tail -1)" != "$img_ver" ]; then
+    echo "[entrypoint] WARN: data is from HestiaCP $data_ver, newer than this image ($img_ver); downgrades are not supported - leaving data as is"
+    return 0
+  fi
+  echo "[entrypoint] upgrading HestiaCP data $data_ver -> $img_ver ..."
+  (
+    set +u; set +o pipefail
+    # shellcheck disable=SC1091
+    source /etc/hestiacp/hestia.conf
+    source "$HESTIA/func/main.sh"
+    source "$HESTIA/func/upgrade.sh"
+    source_conf "$HESTIA/conf/hestia.conf"
+    new_version="$img_ver"
+    HESTIA_BACKUP="/backup/hestia-upgrade/${data_ver}-to-${img_ver}-$(date +%Y%m%d%H%M)"
+    is_debug_build
+    detect_os
+    prepare_upgrade_config
+    upgrade_init_backup
+    upgrade_init_logging
+    {
+      upgrade_start_backup
+      upgrade_health_check
+      upgrade_replace_default_config
+      upgrade_refresh_config
+      upgrade_start_routine
+      source_conf "$HESTIA_BACKUP/upgrade.conf"
+      upgrade_rebuild_web_templates
+      upgrade_rebuild_mail_templates
+      upgrade_rebuild_dns_templates
+      update_whitelabel_logo
+    } >> "$LOG" 2>&1
+    upgrade_set_version "$new_version"
+    upgrade_set_branch "$new_version"
+    upgrade_rebuild_users >> "$LOG" 2>&1
+    upgrade_send_notification_to_panel >> "$LOG" 2>&1
+    echo "[entrypoint] upgrade log: $LOG"
+  ) </dev/null
+  data_ver="$(sed -n "s/^VERSION='\(.*\)'\$/\1/p" "$CF" 2>/dev/null | head -1)"
+  if [ "$data_ver" = "$img_ver" ]; then
+    echo "[entrypoint] HestiaCP data upgraded to $img_ver"
+  else
+    echo "[entrypoint] WARN: HestiaCP upgrade did not complete (data still at $data_ver); see /backup/hestia-upgrade/ - will retry on next start"
+  fi
+}
+hestia_upgrade
 
 # --- regenerate /etc configs from persisted Hestia data --------------------
 # /etc is NOT a persisted volume (only Hestia data/conf, /home and mysql are).
@@ -373,8 +543,13 @@ done
 
 echo "[entrypoint] up. Panel: https://<host>:8083"
 
-# Keep PID 1 alive and surface logs. tini (our ENTRYPOINT) reaps zombies.
-exec tail -F \
+# Keep the container alive and surface logs. tini (PID 1) reaps zombies and
+# forwards SIGTERM here; `wait` (unlike a foreground tail) is interruptible, so
+# the shutdown trap runs straight away.
+tail -F \
   /var/log/hestia/*.log \
   /var/log/nginx/error.log \
-  /dev/null 2>/dev/null
+  /dev/null 2>/dev/null &
+TAIL_PID=$!
+while kill -0 "$TAIL_PID" 2>/dev/null; do wait "$TAIL_PID"; done
+shutdown

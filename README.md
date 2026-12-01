@@ -79,11 +79,16 @@ included (persists data in `./data/*`, no privileged mode):
 ```bash
 docker compose -f docker-compose.example.yml up -d
 ```
-Default admin password is the build placeholder; set your own:
+Admin password: set `HESTIA_ADMIN_PASSWORD` (or `APP_PASSWORD`, which Umbrel
+provides) on the first start and log in as `admin` with it. With neither set, a
+random password is generated and printed once in `docker logs`. It is applied
+once only, so a password you change in the panel later is kept. The image
+itself contains no usable password: the installer's placeholder is locked at
+build time, and the real one is restored before the panel starts.
 
-```bash
-docker exec hestia /usr/local/hestia/bin/v-change-user-password admin 'YOUR_PASSWORD'
-```
+Stopping: the entrypoint shuts the services down in order (panel and web
+first, then MariaDB and PostgreSQL), which needs more than Docker's default
+10 seconds - use `stop_grace_period: 1m` in compose or `docker stop -t 60`.
 
 ## How it stays non-privileged
 
@@ -95,7 +100,19 @@ docker exec hestia /usr/local/hestia/bin/v-change-user-password admin 'YOUR_PASS
 | kernel disk quota | installed with `--quota no` |
 | `privileged: true` + cgroup host | **none**  -  runs with the default cap set |
 
-Installed feature set: **nginx + Apache + php-fpm**, **MariaDB + PostgreSQL**
+Two variants are built from the same Dockerfile:
+
+| Variant | Tags | Contains |
+|---|---|---|
+| full | `latest`, `build-<run>` | everything below |
+| web | `latest-web`, `build-<run>-web` | the same **without mail, DNS and FTP**: web hosting, databases, File Manager, cron, backups |
+
+The web variant is the one to use where the mail/DNS/FTP ports are taken or
+shouldn't be exposed (it is what the Umbrel app uses). Switching variants on
+existing data is safe: the entrypoint matches the panel's config to what the
+image contains, and nothing in the data is deleted.
+
+Installed feature set (full): **nginx + Apache + php-fpm**, **MariaDB + PostgreSQL**
 (with phpMyAdmin/phpPgAdmin through the panel), **mail (exim + dovecot)**,
 **DNS (bind)**, **FTP (vsftpd)**, **File Manager**, **cron and backups**, and
 the **HestiaCP API**. Apache is on by default (build with
@@ -152,8 +169,22 @@ pushes a fresh multi-arch image to GHCR.
 In-place auto-update is intentionally disabled: a pinned container updates by
 **pulling a new image**, not by mutating itself (self-update wouldn't survive a
 container recreate and can break the non-systemd setup). To update, pull the new
-image / redeploy. To force a manual update anyway:
-`docker exec hestia /usr/local/hestia/bin/v-update-sys-hestia-all`.
+image / redeploy.
+
+### Upgrading existing installs
+
+HestiaCP's data and config live in persisted volumes that are seeded once, so
+a new image starts on data written by an older HestiaCP. On start the
+entrypoint compares the version recorded in the persisted `hestia.conf` with
+the installed package, and when the data is older it runs HestiaCP's own
+upgrade routine (the one the package runs on `apt upgrade`): config health
+check and repair, data-format updates, every version-specific upgrade script
+in between, template refresh and user rebuild where those scripts ask for it,
+then it records the new version. Before changing anything it backs up configs
+and templates, with the upgrade log, to `/backup/hestia-upgrade/<from>-to-<to>-<date>/`.
+If the upgrade fails the recorded version is left alone and it is retried on
+the next start. Downgrades (data newer than the image) are not migrated; the
+entrypoint logs a warning and leaves the data as it is.
 
 ## Slimming (opt-in)
 
@@ -188,15 +219,17 @@ docker build -t hestiacp:local .            # single-arch, local
 # multi-arch is done in CI (.github/workflows/build.yml: buildx + QEMU -> GHCR)
 ```
 
-Build args: `WITH_APACHE` (default `yes`), `HESTIA_HOSTNAME`, `HESTIA_EMAIL`,
-`HESTIA_PASSWORD`.
+Build args: `WITH_APACHE`, `WITH_MAIL`, `WITH_DNS`, `WITH_FTP` (all default
+`yes`), `HESTIA_HOSTNAME`, `HESTIA_EMAIL`. The web variant is
+`--build-arg WITH_MAIL=no --build-arg WITH_DNS=no --build-arg WITH_FTP=no`.
 
 ## Image tags
 
 | Tag | Meaning |
 |---|---|
-| `latest` | newest CI build (latest stable HestiaCP) |
-| `<git-sha>` | the exact commit that produced the image |
+| `latest` / `latest-web` | newest CI build (latest stable HestiaCP), full / web variant |
+| `build-<run>` / `build-<run>-web` | one CI run; never re-pushed, so safe to pin |
+| `<git-sha>` / `<git-sha>-web` | the exact commit that produced the image |
 
 Pin by digest (`ghcr.io/ptrinh/hestiacp@sha256:...`) for reproducibility.
 
@@ -216,4 +249,9 @@ and [jhmaverick/hestiacp-docker](https://github.com/jhmaverick/hestiacp-docker).
 
 ## License
 
-Packaging is provided as-is. HestiaCP is (c) the HestiaCP project (GPL-3.0).
+The packaging in this repository is licensed under the
+[GNU General Public License v3.0](LICENSE), the same license as HestiaCP
+((c) the HestiaCP project). The bundled
+[docker-systemctl-replacement](https://github.com/gdraheim/docker-systemctl-replacement)
+scripts in `src/docker-systemctl-replacement/` are (c) Guido U. Draheim and
+remain under the EUPL.

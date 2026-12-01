@@ -10,14 +10,18 @@
 # Version: the installer pulls HestiaCP's `release` branch, i.e. the latest
 # stable release at build time, so each build is automatically up to date.
 #
-# Scope: the full panel. Web hosting (nginx + Apache + PHP-FPM), databases
-# (MariaDB + PostgreSQL, phpMyAdmin/phpPgAdmin), mail (exim + dovecot), DNS
-# (bind), FTP (vsftpd, passive ports 12000-12100), File Manager, cron and
-# backups. Off: clamav/spamassassin (heavy) and the privilege-requiring
+# Scope: two variants are built from this one Dockerfile.
+#  - full (default): web hosting (nginx + Apache + PHP-FPM), databases
+#    (MariaDB + PostgreSQL, phpMyAdmin/phpPgAdmin), mail (exim + dovecot), DNS
+#    (bind), FTP (vsftpd, passive ports 12000-12100), File Manager, cron and
+#    backups.
+#  - web (`-web` tags; WITH_MAIL=no WITH_DNS=no WITH_FTP=no): the same without
+#    mail, DNS and FTP - web hosting, databases, File Manager, cron, backups.
+# Off in both: clamav/spamassassin (heavy) and the privilege-requiring
 # firewall / fail2ban / disk quota.
 #
-# To actually USE mail/DNS/FTP you must publish their ports (see EXPOSE at the
-# bottom / the compose example) and persist /var/spool/exim4 (the mail queue).
+# To actually USE mail/DNS/FTP (full variant) you must publish their ports (see
+# EXPOSE at the bottom / the compose example) and persist /var/spool/exim4.
 # Mailboxes, DKIM keys, DNS zones and FTP accounts all live under /home and
 # /usr/local/hestia/data, which are the standard persisted volumes; the /etc
 # configs for them are regenerated from that data on every container start.
@@ -33,11 +37,18 @@ ARG DEBIAN_FRONTEND=noninteractive
 # / single-dot names (validate_hostname per RFC1178) and aborts.
 ARG HESTIA_HOSTNAME=hestia.umbrel.local
 ARG HESTIA_EMAIL=admin@hestiacp.local
-# Build-time placeholder password; reset at first run from APP_PASSWORD by the entrypoint.
+# Build-time placeholder: the installer insists on a password, but it is never
+# usable - the admin account is LOCKED right after the install (see below) and
+# the entrypoint sets the real password before the panel starts.
 ARG HESTIA_PASSWORD=changeme
-# Full-panel build. Apache included by default; set to "no" for a leaner
-# nginx-only image (note: live domain changes are more reliable nginx-only).
+# Apache included by default; set to "no" for a leaner nginx-only image (note:
+# live domain changes are more reliable nginx-only).
 ARG WITH_APACHE=yes
+# Optional subsystems. All "yes" = the full panel; all "no" = the scoped `-web`
+# variant (web hosting + databases + File Manager only).
+ARG WITH_MAIL=yes
+ARG WITH_DNS=yes
+ARG WITH_FTP=yes
 
 # --- image hygiene (no feature loss) ---------------------------------------
 # Strip docs/man/locales and stop apt pulling recommends/suggests. These apply
@@ -84,15 +95,16 @@ RUN curl -fsSL https://raw.githubusercontent.com/hestiacp/hestiacp/release/insta
  && sed -i -E 's/^[[:space:]]*check_result \$\? "[^"]*(create|domain)[^"]*"[[:space:]]*$/true/' hst-install-debian.sh \
  && touch /var/log/auth.log
 
-# Full panel: nginx (+ Apache) + PHP-FPM, MariaDB + PostgreSQL, mail
-# (exim + dovecot), DNS (bind), FTP (vsftpd), File Manager + cron (added by
-# the installer's late steps, now that it runs to completion). Off: clamav /
-# spamassassin (heavy) and the privilege-requiring firewall / fail2ban / quota.
+# nginx (+ Apache) + PHP-FPM, MariaDB + PostgreSQL, File Manager + cron (added
+# by the installer's late steps, now that it runs to completion), plus - per
+# the WITH_* build args - mail (exim + dovecot), DNS (bind) and FTP (vsftpd).
+# Off: clamav / spamassassin (heavy) and the privilege-requiring firewall /
+# fail2ban / quota.
 RUN ./hst-install-debian.sh \
       --apache "$WITH_APACHE" --phpfpm yes --multiphp no \
-      --vsftpd yes --proftpd no --named yes \
+      --vsftpd "$WITH_FTP" --proftpd no --named "$WITH_DNS" \
       --mysql yes --postgresql yes \
-      --exim yes --dovecot yes --sieve no \
+      --exim "$WITH_MAIL" --dovecot "$WITH_MAIL" --sieve no \
       --clamav no --spamassassin no \
       --iptables no --fail2ban no --quota no \
       --api yes --with-debs no \
@@ -107,6 +119,24 @@ RUN ./hst-install-debian.sh \
  # Add-Database host dropdown) can't happen here - MariaDB/PostgreSQL aren't
  # running during `docker build` - so the entrypoint registers them at runtime.
  && test -x /usr/local/hestia/bin/v-list-users \
+ # Lock the placeholder admin password. /etc/shadow is part of the image, so
+ # without this every fresh container would accept the build-time placeholder
+ # until the entrypoint got round to restoring the real one. Locked in both
+ # places Hestia keeps it: /etc/shadow and the MD5 field of user.conf (which
+ # v-rebuild-user copies back into /etc/shadow). The entrypoint sets the real
+ # password (APP_PASSWORD / HESTIA_ADMIN_PASSWORD, else a random one) BEFORE
+ # the panel is started.
+ && usermod -p '!' admin \
+ && sed -i "s|^MD5='[^']*'|MD5='!'|" /usr/local/hestia/data/users/admin/user.conf \
+ && grep -q "^MD5='!'" /usr/local/hestia/data/users/admin/user.conf \
+ && [ "$(grep '^admin:' /etc/shadow | cut -d: -f2)" = '!' ] \
+ # The installer leaves an @reboot cron job that runs v-add-letsencrypt-host
+ # once: it adds a web domain named after the machine's hostname and requests a
+ # Let's Encrypt certificate for it. On a server that's the panel's own FQDN; in
+ # a container the hostname is the random container ID and /etc is recreated
+ # with every container, so each recreate added a junk domain plus a failed
+ # Let's Encrypt attempt. Not applicable here - drop it.
+ && rm -f /etc/cron.d/hestia-ssl \
  # Strip the build container's throwaway system IP and the default web domain
  # the installer binds to it. At runtime the container gets a DIFFERENT IP, and
  # a baked listen config for the old one makes apache/nginx fail to bind ("could
@@ -223,7 +253,9 @@ RUN if [ -f /etc/vsftpd.conf ]; then \
 RUN if [ -f /etc/exim4/dnsbl.conf ]; then : > /etc/exim4/dnsbl.conf; fi
 
 # panel, hosted sites (HTTP/HTTPS), SSH/SFTP (File Manager), mail
-# (SMTP/submission/SMTPS, POP3/POP3S, IMAP/IMAPS), DNS, FTP (+ passive range)
+# (SMTP/submission/SMTPS, POP3/POP3S, IMAP/IMAPS), DNS, FTP (+ passive range).
+# EXPOSE is metadata only and can't be conditional: in the `-web` variant
+# nothing listens on the mail/DNS/FTP ports.
 EXPOSE 8083 80 443 22 25 465 587 110 995 143 993 53 53/udp 21 12000-12100
 
 # tini as PID1: proper zombie reaping + signal forwarding for our service set.

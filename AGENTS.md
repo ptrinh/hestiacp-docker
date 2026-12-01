@@ -19,14 +19,23 @@ Builds a **non-privileged, multi-arch** HestiaCP Docker image
 ## Layout
 - `Dockerfile` — debian:12-slim; image hygiene (no-recommends, doc/man/locale
   strip, same-layer clean); installs HestiaCP from the `release` branch (latest
-  stable). Build args: `WITH_APACHE` (default yes), `HESTIA_HOSTNAME/EMAIL/PASSWORD`.
+  stable). Build args: `WITH_APACHE`, `WITH_MAIL`, `WITH_DNS`, `WITH_FTP`
+  (default yes; all three "no" = the `-web` variant), `HESTIA_HOSTNAME/EMAIL`.
+  The admin password is locked at build; the entrypoint sets the real one
+  before the panel starts.
 - `src/patch-hst-install.php` — re-links the systemctl shim after the
   installer's `apt upgrade` steps (which restore real systemd). Anchored on
   installer strings; update anchors if HestiaCP changes the installer.
-- `src/entrypoint.sh` — runtime service start + keep-alive (PID1 work).
+- `src/entrypoint.sh` — runtime service start + keep-alive (PID1 work):
+  admin password restore, subsystem reconcile (full <-> web), HestiaCP data
+  upgrade (`hestia_upgrade`), SIGTERM trap that stops services in order.
+- `tests/lifecycle.sh` — container-level checks run in CI for both variants
+  (password lock, clean stop/start, no hostname domain, upgrade from an old
+  image). `tests/e2e.sh` drives the panel like a browser (run by hand).
 - `src/slim.sh` — opt-in RAM/CPU tuning + component removal.
-- `.github/workflows/build.yml` — buildx + QEMU → multi-arch
-  (linux/amd64,linux/arm64) → GHCR; weekly schedule + on push.
+- `.github/workflows/build.yml` — native amd64 + arm64 runners × {full, web}
+  → multi-arch manifests on GHCR (`build-<run>`, `build-<run>-web`); weekly
+  schedule + on push; then smoke + lifecycle tests.
 
 ## Gotchas
 - HestiaCP CLI isn't on PATH under non-login `docker exec` — call by absolute

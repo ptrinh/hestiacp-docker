@@ -1,8 +1,12 @@
 name: build
 
-# Builds a non-privileged, multi-arch HestiaCP image and pushes it to GHCR.
+# Builds a non-privileged, multi-arch HestiaCP image and pushes it to GHCR, in
+# two variants from the same Dockerfile:
+#   full - everything (tags: latest, <sha>, build-<run_id>)
+#   web  - no mail / DNS / FTP (tags: latest-web, <sha>-web, build-<run_id>-web)
 # Each architecture is built on a NATIVE runner (no QEMU emulation) for speed,
-# then merged into one multi-arch manifest, then smoke-tested unprivileged.
+# then merged into one multi-arch manifest per variant, then tested unprivileged
+# (login UI smoke test + tests/lifecycle.sh).
 # The installer pulls HestiaCP's `release` branch, so each build is the latest
 # stable HestiaCP.
 
@@ -15,10 +19,13 @@ on:
 
 env:
   IMAGE: ghcr.io/${{ github.repository_owner }}/hestiacp
+  # An older published build (HestiaCP 1.9.x, full variant) that the lifecycle
+  # test upgrades FROM, to exercise the data migration on every build.
+  UPGRADE_FROM: ghcr.io/${{ github.repository_owner }}/hestiacp:build-29554312819
 
 jobs:
   build:
-    name: build (${{ matrix.platform }})
+    name: build (${{ matrix.variant }}, ${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -26,13 +33,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        variant: [full, web]
+        arch: [amd64, arm64]
         include:
-          - platform: linux/amd64
+          - arch: amd64
+            platform: linux/amd64
             runner: ubuntu-latest
-            arch: amd64
-          - platform: linux/arm64
+          - arch: arm64
+            platform: linux/arm64
             runner: ubuntu-24.04-arm   # native arm64 runner  -  no emulation
-            arch: arm64
+          - variant: full
+            optional: "yes"
+          - variant: web
+            optional: "no"
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -48,8 +61,12 @@ jobs:
         with:
           context: .
           platforms: ${{ matrix.platform }}
-          cache-from: type=gha,scope=${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+          build-args: |
+            WITH_MAIL=${{ matrix.optional }}
+            WITH_DNS=${{ matrix.optional }}
+            WITH_FTP=${{ matrix.optional }}
+          cache-from: type=gha,scope=${{ matrix.variant }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.variant }}-${{ matrix.arch }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
       - name: Export digest
         run: |
@@ -57,21 +74,30 @@ jobs:
           echo "${{ steps.build.outputs.digest }}" > "/tmp/digests/${{ matrix.arch }}"
       - uses: actions/upload-artifact@v4
         with:
-          name: digest-${{ matrix.arch }}
+          name: digest-${{ matrix.variant }}-${{ matrix.arch }}
           path: /tmp/digests/*
           retention-days: 1
 
   merge:
+    name: merge (${{ matrix.variant }})
     needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: full
+            suffix: ""
+          - variant: web
+            suffix: "-web"
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: /tmp/digests
-          pattern: digest-*
+          pattern: digest-${{ matrix.variant }}-*
           merge-multiple: true
       - uses: docker/setup-buildx-action@v3
       - name: Log in to GHCR
@@ -88,23 +114,41 @@ jobs:
           done
           # build-<run_id> is unique per workflow run and never re-pushed, so a
           # downstream `tag@sha256` pin to it won't drift when main is rebuilt.
-          docker buildx imagetools create \
-            -t ${IMAGE}:latest \
-            -t ${IMAGE}:${{ github.sha }} \
-            -t ${IMAGE}:build-${{ github.run_id }} \
+          # `latest` only moves for builds of main; a manual run on another
+          # branch still gets its own sha + build-<run_id> tags for testing.
+          LATEST=""
+          if [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            LATEST="-t ${IMAGE}:latest${{ matrix.suffix }}"
+          fi
+          docker buildx imagetools create $LATEST \
+            -t ${IMAGE}:${{ github.sha }}${{ matrix.suffix }} \
+            -t ${IMAGE}:build-${{ github.run_id }}${{ matrix.suffix }} \
             $REFS
-          docker buildx imagetools inspect ${IMAGE}:build-${{ github.run_id }}
+          docker buildx imagetools inspect ${IMAGE}:build-${{ github.run_id }}${{ matrix.suffix }}
 
-  smoke-test:
+  test:
+    name: test (${{ matrix.variant }})
     needs: merge
     runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: full
+            suffix: ""
+          - variant: web
+            suffix: "-web"
+    env:
+      TAG: build-${{ github.run_id }}${{ matrix.suffix }}
     steps:
+      - uses: actions/checkout@v4
       - name: Run UNPRIVILEGED and verify the panel responds
         run: |
           set -e
           # Note: no --privileged, no --cap-add  -  proves it runs with the
           # default Docker capability set.
-          docker run -d --name hestia -p 8083:8083 ${IMAGE}:latest
+          docker run -d --name hestia -p 8083:8083 ${IMAGE}:${TAG}
           echo "waiting for the login UI to render (not just respond)..."
           ok=0
           for i in $(seq 1 60); do
@@ -119,3 +163,15 @@ jobs:
           echo "--- container logs (tail) ---"; docker logs --tail 40 hestia || true
           if [ "$ok" != 1 ]; then echo "SMOKE TEST FAILED: login UI did not render"; exit 1; fi
           echo "SMOKE TEST PASSED: login UI rendered, unprivileged, on 8083"
+          echo "--- variant check: listening mail/DNS/FTP daemons ---"
+          svc=$(docker exec hestia sh -c 'for p in exim4 dovecot named vsftpd; do pgrep -x "$p" >/dev/null && printf "%s " "$p"; done; true')
+          echo "running: ${svc:-none}"
+          if [ "${{ matrix.variant }}" = "web" ] && [ -n "$svc" ]; then
+            echo "web variant must not run mail/DNS/FTP daemons"; exit 1
+          fi
+          if [ "${{ matrix.variant }}" = "full" ] && [ -z "$svc" ]; then
+            echo "full variant should run mail/DNS/FTP daemons"; exit 1
+          fi
+          docker rm -f hestia
+      - name: Lifecycle test (password lock, clean stop, recreate, upgrade)
+        run: tests/lifecycle.sh "${IMAGE}:${TAG}" "${UPGRADE_FROM}"

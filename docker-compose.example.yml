@@ -8,11 +8,19 @@
 
 services:
   hestia:
+    # Full panel. For web hosting + databases only (no mail/DNS/FTP) use
+    # ghcr.io/ptrinh/hestiacp:latest-web and drop the mail/DNS/FTP ports and
+    # the exim-spool volume below.
     image: ghcr.io/ptrinh/hestiacp:latest
     container_name: hestiacp
     restart: unless-stopped
+    # lets MariaDB/PostgreSQL shut down cleanly on stop (default is only 10s)
+    stop_grace_period: 1m
     environment:
       - TZ=UTC
+      # Admin password, applied once on the first start. Leave unset to have a
+      # random one generated and printed in `docker logs hestiacp`.
+      # - HESTIA_ADMIN_PASSWORD=change-me-please
       # Optional, OFF by default. Uncomment for key-only SSH into the container
       # (prefer `docker exec` for admin; HestiaCP manages per-user keys itself):
       # - ENABLE_SSH=true
@@ -56,8 +64,8 @@ services:
       retries: 10
       start_period: 5m
 
-# First login: user "admin" with the image's build-time placeholder password.
-# Change it immediately:
+# First login: user "admin" with HESTIA_ADMIN_PASSWORD, or the generated
+# password from `docker logs hestiacp`. To change it later use the panel, or:
 #   docker exec hestiacp /usr/local/hestia/bin/v-change-user-password admin 'YOUR_PASSWORD'
 #
 # Slim it down later (optional): docker exec -it hestiacp slim.sh --all
