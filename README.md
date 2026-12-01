@@ -182,6 +182,10 @@ check and repair, data-format updates, every version-specific upgrade script
 in between, template refresh and user rebuild where those scripts ask for it,
 then it records the new version. Before changing anything it backs up configs
 and templates, with the upgrade log, to `/backup/hestia-upgrade/<from>-to-<to>-<date>/`.
+The databases are handled too: `mariadb-upgrade` runs on every start (a no-op
+unless the image's MariaDB is newer than the data), and the PostgreSQL major
+version is pinned at build time (`PG_MAJOR`, currently 18) because a cluster
+cannot be started by a different major version.
 If the upgrade fails the recorded version is left alone and it is retried on
 the next start. Downgrades (data newer than the image) are not migrated; the
 entrypoint logs a warning and leaves the data as it is.

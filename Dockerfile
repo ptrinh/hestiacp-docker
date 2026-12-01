@@ -49,6 +49,12 @@ ARG WITH_APACHE=yes
 ARG WITH_MAIL=yes
 ARG WITH_DNS=yes
 ARG WITH_FTP=yes
+# PostgreSQL major version. Pinned on purpose: the installer would otherwise
+# take whatever is newest at build time, and a cluster created by one major
+# version can't be started by the next - so a routine image update would leave
+# existing PostgreSQL databases offline. Bumping this needs a data migration
+# (pg_upgrade / dump + restore) for existing installs.
+ARG PG_MAJOR=18
 
 # --- image hygiene (no feature loss) ---------------------------------------
 # Strip docs/man/locales and stop apt pulling recommends/suggests. These apply
@@ -65,6 +71,10 @@ RUN printf '%s\n' \
 RUN apt-get update && apt-get -y upgrade \
  && apt-get install -y --no-install-recommends \
       sudo wget curl ca-certificates git unzip lsb-release php-cli python3 procps tini \
+      # `ip` is what Hestia uses to validate the interface in v-add-sys-ip. It
+      # used to arrive only as a dependency of the mail/DNS packages, so the
+      # web variant had no system IP and couldn't build any vhost.
+      iproute2 \
  && apt-get remove -y apparmor || true \
  && apt-get clean && rm -rf /var/lib/apt/lists/* /var/log/* /tmp/*
 
@@ -93,6 +103,11 @@ RUN curl -fsSL https://raw.githubusercontent.com/hestiacp/hestiacp/release/insta
  # completion; we start the services ourselves at runtime.
  && sed -i -E 's/^[[:space:]]*check_result \$\? "[^"]*start failed[^"]*"[[:space:]]*$/true/' hst-install-debian.sh \
  && sed -i -E 's/^[[:space:]]*check_result \$\? "[^"]*(create|domain)[^"]*"[[:space:]]*$/true/' hst-install-debian.sh \
+ # Pin the PostgreSQL major version (see PG_MAJOR above): the installer's
+ # package list asks for the unversioned metapackages.
+ && sed -i -E "s/ postgresql postgresql-contrib( |$)/ postgresql-${PG_MAJOR}\1/" hst-install-debian.sh \
+ && grep -q " postgresql-${PG_MAJOR}" hst-install-debian.sh \
+ && ! grep -qE " postgresql postgresql-contrib( |$)" hst-install-debian.sh \
  && touch /var/log/auth.log
 
 # nginx (+ Apache) + PHP-FPM, MariaDB + PostgreSQL, File Manager + cron (added
@@ -119,6 +134,8 @@ RUN ./hst-install-debian.sh \
  # Add-Database host dropdown) can't happen here - MariaDB/PostgreSQL aren't
  # running during `docker build` - so the entrypoint registers them at runtime.
  && test -x /usr/local/hestia/bin/v-list-users \
+ && command -v ip >/dev/null \
+ && test -d "/etc/postgresql/${PG_MAJOR}/main" \
  # Lock the placeholder admin password. /etc/shadow is part of the image, so
  # without this every fresh container would accept the build-time placeholder
  # until the entrypoint got round to restoring the real one. Locked in both

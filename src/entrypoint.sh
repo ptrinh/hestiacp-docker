@@ -116,6 +116,9 @@ fi
 # placeholder is never valid). The real hash lives in the persisted user.conf
 # (MD5='...'); put it back first thing, so there is no window in which the
 # panel is up with anything but the real password.
+# (Hestia's CLI logs every action to /usr/local/hestia/log -> /var/log/hestia,
+# which the build strips; without it v-change-user-password reports failure.)
+mkdir -p /var/log/hestia
 ADMIN_UC=/usr/local/hestia/data/users/admin/user.conf
 admin_hash() { sed -n "s/^MD5='\(.*\)'\$/\1/p" "$ADMIN_UC" 2>/dev/null | head -1; }
 PW_SENTINEL=/usr/local/hestia/data/.admin-password-set
@@ -248,6 +251,20 @@ for svc in cron mariadb ${PHPFPM:-} exim4 dovecot named vsftpd hestia; do
   fi
 done
 
+# --- MariaDB: bring system tables up to this image's server version --------
+# The image's MariaDB moves forward with HestiaCP releases (e.g. 11.4 -> 12.3)
+# while /var/lib/mysql is persisted. mariadb-upgrade is what the package runs
+# after a server upgrade; it is a no-op (milliseconds) when already current.
+if command -v mariadb-upgrade >/dev/null 2>&1; then
+  for _ in $(seq 1 30); do mariadb -e 'SELECT 1' >/dev/null 2>&1 && break; sleep 2; done
+  MU="$(mariadb-upgrade 2>&1)"; MU_RC=$?
+  if [ "$MU_RC" != 0 ]; then
+    echo "[entrypoint] WARN: mariadb-upgrade failed: $(printf '%s' "$MU" | tail -1)"
+  elif ! printf '%s' "$MU" | grep -q 'no need to run'; then
+    echo "[entrypoint] MariaDB system tables upgraded to $(mariadb -N -e 'SELECT VERSION()' 2>/dev/null)"
+  fi
+fi
+
 # --- PostgreSQL cluster + DB-host registration -----------------------------
 # Debian's postgresql.service is just a wrapper that, under systemd, pulls in
 # the versioned postgresql@<ver>-main unit; the systemctl shim can't, so the
@@ -259,6 +276,8 @@ if command -v pg_ctlcluster >/dev/null 2>&1; then
       pg_ctlcluster "$PGVER" main start >/dev/null 2>&1 \
         && echo "[entrypoint] started postgresql $PGVER" \
         || echo "[entrypoint] WARN: postgresql $PGVER start failed (continuing)"
+    else
+      echo "[entrypoint] WARN: the PostgreSQL data in /var/lib/postgresql/$PGVER was created by PostgreSQL $PGVER, but this image ships $(ls /etc/postgresql 2>/dev/null | tr '\n' ' ')- PostgreSQL is NOT running. Use an image with PostgreSQL $PGVER, or migrate the data (pg_upgrade / dump + restore)."
     fi
   done
 fi
