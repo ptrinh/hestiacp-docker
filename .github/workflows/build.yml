@@ -8,7 +8,9 @@ name: build
 # then merged into one multi-arch manifest per variant, then tested unprivileged
 # (login UI smoke test + tests/lifecycle.sh).
 # The installer pulls HestiaCP's `release` branch, so each build is the latest
-# stable HestiaCP.
+# stable HestiaCP. The layer cache would otherwise freeze the packages at
+# the day it was filled, so PKG_DATE (today, UTC) is passed as a build arg: the
+# first build of a day installs everything fresh.
 
 on:
   push:
@@ -55,6 +57,10 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Package date (busts the layer cache once a day)
+        id: pkg
+        # See PKG_DATE in the Dockerfile. UTC, so all four builds of a run agree.
+        run: echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
       - name: Build and push by digest
         id: build
         uses: docker/build-push-action@v6
@@ -62,6 +68,7 @@ jobs:
           context: .
           platforms: ${{ matrix.platform }}
           build-args: |
+            PKG_DATE=${{ steps.pkg.outputs.date }}
             WITH_MAIL=${{ matrix.optional }}
             WITH_DNS=${{ matrix.optional }}
             WITH_FTP=${{ matrix.optional }}
