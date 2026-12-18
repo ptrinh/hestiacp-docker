@@ -145,13 +145,16 @@ docker stop -t 90 "$C" >/dev/null; docker rm "$C" >/dev/null
 # ---------------------------------------------------------------------------
 step "5b. no password given: a random one is generated"
 # shellcheck disable=SC2086
-docker run -d --name "$C" $EXTRA "$IMAGE" >/dev/null
+docker run -d --name "$C" -e PHP_APCU_SHM_SIZE=64M $EXTRA "$IMAGE" >/dev/null
 if wait_up; then
   L="$(docker logs "$C" 2>&1)"
   GEN="$(echo "$L" | sed -n 's/.*generated admin password: //p' | head -1)"
   [ -n "$GEN" ] && ok "a generated password is printed in the log" || fail "no generated password in the log"
   [ -n "$GEN" ] && pw_ok "$GEN" && ok "the generated password works" || fail "the generated password does not work"
   pw_ok "$PLACEHOLDER" && fail "placeholder password accepted" || ok "placeholder password rejected"
+  # PHP_APCU_SHM_SIZE: the size PHP-FPM itself reports, not just the file
+  A="$(docker exec "$C" sh -c 'for b in /usr/sbin/php-fpm*; do "$b" -i 2>/dev/null | sed -n "s/^apc.shm_size => \([^ ]*\) .*/\1/p"; done' | sort -u | tr '\n' ' ')"
+  [ "$A" = "64M " ] && ok "PHP_APCU_SHM_SIZE applied to every PHP-FPM (64M)" || fail "apc.shm_size is '$A', expected 64M"
 else
   fail "panel did not come up without a password"
 fi

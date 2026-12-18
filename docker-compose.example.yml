@@ -25,6 +25,9 @@ services:
       # (prefer `docker exec` for admin; HestiaCP manages per-user keys itself):
       # - ENABLE_SSH=true
       # - SSH_AUTHORIZED_KEYS=ssh-ed25519 AAAA... you@host
+      # Optional. APCu (PHP in-memory cache, e.g. for a WordPress object cache)
+      # is installed but gets only 32M, shared by all sites. Raise it here:
+      # - PHP_APCU_SHM_SIZE=128M
     ports:
       - "8083:8083"    # control panel UI (always)
       - "80:80"        # hosted websites  -  HTTP   (drop if you only use the panel)
