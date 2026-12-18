@@ -105,6 +105,9 @@ docker exec "$C" su -s /bin/sh postgres -c "psql -qc 'CREATE TABLE lc (i int); I
 docker exec "$C" "$HB/v-add-user" lcuser "Lc-User-Pw-12345" lc@example.com >/dev/null 2>&1
 docker exec "$C" "$HB/v-add-web-domain" lcuser lc.example.com >/dev/null 2>&1
 docker exec "$C" sh -c 'echo lifecycle-ok > /home/lcuser/web/lc.example.com/public_html/index.html' 2>/dev/null
+docker exec "$C" "$HB/v-add-cron-job" lcuser '*/5' '*' '*' '*' '*' 'true lc-cron-marker' >/dev/null 2>&1
+user_cron() { docker exec "$C" crontab -l -u lcuser 2>/dev/null | grep -c 'lc-cron-marker'; }
+[ "$(user_cron)" = 1 ] && ok "user cron job installed" || fail "user cron job was not installed"
 [ "$(site)" = "lifecycle-ok" ] && ok "a new site is served" || fail "new site is not served (got: $(site | head -c 80))"
 T0=$(date +%s); docker stop -t 90 "$C" >/dev/null; T1=$(date +%s)
 echo "  stop took $((T1-T0))s, exit code $(docker inspect -f '{{.State.ExitCode}}' "$C")"
@@ -137,6 +140,7 @@ pw_ok "$PW" && ok "admin password survived the recreate" || fail "admin password
 [ "$(docker exec "$C" mariadb -N -e 'SELECT i FROM lc.t' 2>/dev/null)" = "42" ] && ok "MariaDB data survived" || fail "MariaDB data lost"
 [ "$(docker exec "$C" su -s /bin/sh postgres -c "psql -tAc 'SELECT i FROM lc'" 2>/dev/null)" = "42" ] && ok "PostgreSQL data survived" || fail "PostgreSQL data lost"
 [ "$(site)" = "lifecycle-ok" ] && ok "site served after recreate" || fail "site not served after recreate"
+[ "$(user_cron)" = 1 ] && ok "user cron job survived the recreate" || fail "user cron job lost on recreate"
 sleep 30
 D="$(domains)"
 [ "$D" = "lc.example.com" ] && ok "still no hostname domain after recreate" || fail "unexpected web domain(s): $D"
