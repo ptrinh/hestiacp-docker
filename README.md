@@ -86,6 +86,14 @@ once only, so a password you change in the panel later is kept. The image
 itself contains no usable password: the installer's placeholder is locked at
 build time, and the real one is restored before the panel starts.
 
+PHP caching: OPcache and the APCu extension come with every PHP version
+HestiaCP installs. APCu gets PHP's default 32M of shared memory, and that one
+segment is shared by all sites on the same PHP version. Set
+`PHP_APCU_SHM_SIZE` (for example `128M`) to raise it; it is applied on every
+start. APCu is not isolated between sites, so use it for an object cache only
+when you trust every site on the box, and give each WordPress its own
+`WP_CACHE_KEY_SALT`. Redis and Memcached are not included.
+
 Stopping: the entrypoint shuts the services down in order (panel and web
 first, then MariaDB and PostgreSQL), which needs more than Docker's default
 10 seconds - use `stop_grace_period: 1m` in compose or `docker stop -t 60`.

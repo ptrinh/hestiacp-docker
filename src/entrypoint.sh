@@ -224,6 +224,26 @@ pkill -x sshd 2>/dev/null || true
 /usr/sbin/sshd && echo "[entrypoint] sshd up (File Manager / SFTP on :22)" \
   || echo "[entrypoint] WARN: sshd failed to start (File Manager will be empty)"
 
+# --- APCu size (optional) ---------------------------------------------------
+# HestiaCP installs the APCu extension with every PHP version, at PHP's default
+# of 32M of shared memory. That one segment is shared by every site running on
+# the same PHP version, so a few WordPress object caches fill it quickly. Set
+# PHP_APCU_SHM_SIZE (e.g. 128M) to raise it. /etc/php is not persisted, so the
+# file is written on every start and covers every installed PHP version,
+# including ones added in the panel later (after the next restart).
+# NB: APCu is not isolated between sites: use it only when you trust every
+# site on the box, and give each WordPress its own WP_CACHE_KEY_SALT.
+if [ -n "${PHP_APCU_SHM_SIZE:-}" ]; then
+  if printf '%s' "$PHP_APCU_SHM_SIZE" | grep -qE '^[1-9][0-9]*[MG]$'; then
+    for d in /etc/php/*/fpm/conf.d; do
+      [ -d "$d" ] && printf 'apc.shm_size=%s\n' "$PHP_APCU_SHM_SIZE" > "$d/99-apcu-size.ini"
+    done
+    echo "[entrypoint] APCu shared memory set to $PHP_APCU_SHM_SIZE"
+  else
+    echo "[entrypoint] WARN: ignoring PHP_APCU_SHM_SIZE='$PHP_APCU_SHM_SIZE' (expected e.g. 128M or 1G)"
+  fi
+fi
+
 # Detect the installed PHP-FPM unit (version-agnostic, e.g. php8.3-fpm).
 PHPFPM="$(ls /lib/systemd/system/ 2>/dev/null | grep -oE 'php[0-9.]+-fpm\.service' | head -1 | sed 's/\.service$//')"
 
