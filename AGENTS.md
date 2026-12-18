@@ -43,6 +43,10 @@ Builds a **non-privileged, multi-arch** HestiaCP Docker image
   schedule + on push; then smoke + lifecycle tests.
 
 ## Gotchas
+- Package versions come from the day's first build: CI passes `PKG_DATE`
+  (UTC date) as a build arg placed before the first `apt` layer. Without it
+  the GHA layer cache keeps serving the old install layers and "rebuild to
+  update" does nothing. Don't move the ARG below the install steps.
 - HestiaCP CLI isn't on PATH under non-login `docker exec` — call by absolute
   path `/usr/local/hestia/bin/...`.
 - arm64 builds are QEMU-emulated in CI and slow (30–90 min).

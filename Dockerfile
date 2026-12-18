@@ -68,6 +68,17 @@ RUN printf '%s\n' \
  && printf '%s\n' 'APT::Install-Recommends "false";' 'APT::Install-Suggests "false";' \
       > /etc/apt/apt.conf.d/99lean
 
+# --- package freshness -------------------------------------------------------
+# Everything below installs "whatever is latest today" (Debian, HestiaCP's apt
+# repo, PHP from sury), but a Docker layer is reused for as long as its text is
+# unchanged: with the CI layer cache, every build silently shipped the packages
+# of the day the cache was first filled (found 2026-12-18: a build on the day
+# after PHP 8.5.14 came out still had 8.5.13). CI passes today's date here, so
+# the first build of each day reinstalls from scratch and later builds that day
+# reuse it. A local build without the arg keeps Docker's normal caching.
+ARG PKG_DATE=unset
+RUN echo "packages as of: $PKG_DATE" > /etc/hestiacp-docker-pkg-date
+
 RUN apt-get update && apt-get -y upgrade \
  && apt-get install -y --no-install-recommends \
       sudo wget curl ca-certificates git unzip lsb-release php-cli python3 procps tini \
