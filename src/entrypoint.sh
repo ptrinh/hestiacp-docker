@@ -512,6 +512,14 @@ if [ -d /usr/local/hestia/data/users ]; then
     # isn't configured in hestia.conf.
     "$HEBIN/v-rebuild-web-domains" "$u" no >/dev/null 2>&1 \
       || echo "[entrypoint] WARN: web-domain rebuild failed for $u"
+    # Cron jobs: the per-user crontab lives in /var/spool/cron, which is not
+    # persisted, and v-rebuild-user does not write it back. Without this a
+    # recreated container silently stops running every user's cron jobs
+    # (seen on a production box, 2026-12-18: the panel still listed the job).
+    if grep -qE "^CRON_SYSTEM='.+'" /usr/local/hestia/conf/hestia.conf 2>/dev/null; then
+      "$HEBIN/v-rebuild-cron-jobs" "$u" no >/dev/null 2>&1 \
+        || echo "[entrypoint] WARN: cron rebuild failed for $u"
+    fi
     if grep -qE "^MAIL_SYSTEM='.+'" /usr/local/hestia/conf/hestia.conf 2>/dev/null; then
       "$HEBIN/v-rebuild-mail-domains" "$u" >/dev/null 2>&1 \
         || echo "[entrypoint] WARN: mail-domain rebuild failed for $u"

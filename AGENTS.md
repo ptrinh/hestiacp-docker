@@ -29,6 +29,9 @@ Builds a **non-privileged, multi-arch** HestiaCP Docker image
 - `src/entrypoint.sh` — runtime service start + keep-alive (PID1 work):
   admin password restore, subsystem reconcile (full <-> web), HestiaCP data
   upgrade (`hestia_upgrade`), SIGTERM trap that stops services in order.
+  Per-user state under /etc and /var/spool is rebuilt from Hestia data on every
+  start (web, mail, DNS, cron): anything a user owns outside the volumes needs
+  a `v-rebuild-*` call here or it is lost on recreate.
   Also applies `PHP_APCU_SHM_SIZE` (writes `99-apcu-size.ini` for every PHP
   version on each start; `/etc/php` is not a volume).
 - `tests/lifecycle.sh` — container-level checks run in CI for both variants
